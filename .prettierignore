@@ -1,0 +1,6 @@
+dist/
+dist-examples/
+coverage/
+node_modules/
+*.tgz
+package-lock.json
