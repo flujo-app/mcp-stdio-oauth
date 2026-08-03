@@ -170,3 +170,13 @@ The published package includes the reference Gmail server as an executable. An M
 ```
 
 Create a Google **Desktop app** OAuth client first. The executable uses the non-sensitive `gmail.labels` scope by default and in-memory token storage by design; see [the Gmail example guide](./examples/gmail-server/README.md) before testing or replacing the store for production.
+
+## Release
+
+From a normal interactive terminal, run:
+
+```sh
+npm run release
+```
+
+The command starts `npm login` when necessary, runs the complete verification suite, publishes the public package, and checks that npm serves version `0.1.0`. Passwords, tokens, and one-time codes are handled only by npm's own interactive process. Tagged GitHub releases publish with provenance through the separate workflow.

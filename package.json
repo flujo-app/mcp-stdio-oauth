@@ -63,6 +63,7 @@
     "test:coverage": "vitest run --coverage",
     "test:package": "node scripts/package-smoke.mjs",
     "verify": "npm run lint && npm run check && npm test && npm run build && npm run test:package && npm pack --dry-run",
+    "release": "node scripts/release-npm.mjs",
     "example:mock": "tsx examples/mock-provider-server/src/index.ts",
     "example:gmail": "tsx examples/gmail-server/src/index.ts",
     "prepack": "npm run build"
