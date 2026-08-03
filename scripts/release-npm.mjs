@@ -1,9 +1,37 @@
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
 
-const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+const npmCliCandidates = [
+  process.env.npm_execpath,
+  process.env.APPDATA
+    ? path.join(
+        process.env.APPDATA,
+        "npm",
+        "node_modules",
+        "npm",
+        "bin",
+        "npm-cli.js",
+      )
+    : undefined,
+  path.join(
+    path.dirname(process.execPath),
+    "node_modules",
+    "npm",
+    "bin",
+    "npm-cli.js",
+  ),
+].filter((candidate) => candidate && existsSync(candidate));
+
+const npmCli = npmCliCandidates[0];
+if (!npmCli) {
+  throw new Error("Could not locate npm-cli.js for the release command.");
+}
 
 function run(args, { allowFailure = false } = {}) {
-  const result = spawnSync(npmCommand, args, { stdio: "inherit" });
+  const result = spawnSync(process.execPath, [npmCli, ...args], {
+    stdio: "inherit",
+  });
   if (result.error) {
     throw result.error;
   }
@@ -12,6 +40,12 @@ function run(args, { allowFailure = false } = {}) {
     process.exit(status);
   }
   return status;
+}
+
+if (process.argv.includes("--check")) {
+  run(["--version"]);
+  process.stdout.write("npm release command self-check passed.\n");
+  process.exit(0);
 }
 
 if (run(["whoami"], { allowFailure: true }) !== 0) {
