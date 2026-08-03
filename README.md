@@ -179,4 +179,4 @@ From a normal interactive terminal, run:
 npm run release
 ```
 
-The command starts `npm login` when necessary, runs the complete verification suite, publishes the public package, and checks that npm serves version `0.1.0`. Passwords, tokens, and one-time codes are handled only by npm's own interactive process. Tagged GitHub releases publish with provenance through the separate workflow.
+The command starts `npm login` when necessary, runs the complete verification suite, publishes the public package, and checks that npm serves the package version. It is idempotent: when that immutable version already exists, verification still runs and the duplicate publish is skipped. Passwords, tokens, and one-time codes are handled only by npm's own interactive process. Tagged GitHub releases publish with provenance through the separate workflow.

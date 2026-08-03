@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 const npmCliCandidates = [
@@ -42,13 +43,37 @@ function run(args, { allowFailure = false } = {}) {
   return status;
 }
 
+function readPublishedVersion(packageSpec) {
+  const result = spawnSync(
+    process.execPath,
+    [npmCli, "view", packageSpec, "version", "--json"],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+  );
+  if (result.status !== 0) {
+    return undefined;
+  }
+  try {
+    const value = JSON.parse(result.stdout);
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 if (process.argv.includes("--check")) {
   run(["--version"]);
   process.stdout.write("npm release command self-check passed.\n");
   process.exit(0);
 }
 
-if (run(["whoami"], { allowFailure: true }) !== 0) {
+const packageJson = JSON.parse(
+  await readFile(new URL("../package.json", import.meta.url), "utf8"),
+);
+const packageSpec = `${packageJson.name}@${packageJson.version}`;
+const alreadyPublished =
+  readPublishedVersion(packageSpec) === packageJson.version;
+
+if (!alreadyPublished && run(["whoami"], { allowFailure: true }) !== 0) {
   process.stdout.write(
     "npm authentication is required. Complete the login flow below.\n",
   );
@@ -56,5 +81,11 @@ if (run(["whoami"], { allowFailure: true }) !== 0) {
 }
 
 run(["run", "verify"]);
-run(["publish", "--access", "public"]);
-run(["view", "mcp-stdio-oauth@0.1.0", "version"]);
+if (alreadyPublished) {
+  process.stdout.write(
+    `${packageSpec} is already published; skipping immutable version.\n`,
+  );
+} else {
+  run(["publish", "--access", "public"]);
+}
+run(["view", packageSpec, "version"]);
