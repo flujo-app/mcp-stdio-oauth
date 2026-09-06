@@ -27,6 +27,7 @@ import type {
 
 interface McpRequestContextLike {
   mcpReq?: {
+    signal?: AbortSignal;
     envelope?: unknown;
     inputResponses?: Record<string, unknown>;
     requestState?: <T = string>() => T | undefined;
@@ -49,6 +50,7 @@ interface HighLevelMcpServerLike {
 
 export interface StdioOAuthServerContext {
   readonly mcpContext: unknown;
+  readonly signal?: AbortSignal;
   readonly protocolVersion: string | undefined;
   readonly clientEnvelope: unknown;
   readonly inputResponses: Record<string, unknown> | undefined;
@@ -85,6 +87,7 @@ function toExtensionContext(
   const mcpContext = (context ?? {}) as McpRequestContextLike;
   return {
     mcpContext: context,
+    ...(mcpContext.mcpReq?.signal ? { signal: mcpContext.mcpReq.signal } : {}),
     protocolVersion: server.getNegotiatedProtocolVersion?.(),
     clientEnvelope: mcpContext.mcpReq?.envelope,
     inputResponses: mcpContext.mcpReq?.inputResponses,
@@ -167,10 +170,23 @@ async function resolveLegacyUrlElicitation(
     }
 
     const [inputRequestKey, inputRequest] = entries[0]!;
-    const response = await elicitInput.call(rawMcpContext.mcpReq, {
-      ...inputRequest.params,
-      elicitationId: incomplete.data.requestState,
-    });
+    let response: unknown;
+    try {
+      response = await elicitInput.call(rawMcpContext.mcpReq, {
+        ...inputRequest.params,
+        elicitationId: incomplete.data.requestState,
+      });
+    } catch (error) {
+      // Give the provider owner the same cleanup signal as a declined consent UI.
+      await Promise.resolve(
+        implementation.start(params, {
+          ...context,
+          inputResponses: { [inputRequestKey]: { action: "cancel" } },
+          requestState: incomplete.data.requestState,
+        }),
+      ).catch(() => {});
+      throw error;
+    }
     const nextContext: StdioOAuthServerContext = {
       ...context,
       inputResponses: { [inputRequestKey]: response },

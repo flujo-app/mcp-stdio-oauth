@@ -42,6 +42,7 @@ interface ActiveFlow {
   originalId: RequestId;
   request: JsonRpcRequest;
   rounds: number;
+  handling?: boolean;
   sendOptions?: TransportSendOptions;
 }
 
@@ -88,7 +89,10 @@ class StdioOAuthMrtrDriver implements StdioOAuthMrtrController {
   private activeAuthorizationId: string | undefined;
   private urlHandler: UrlElicitationHandler | undefined;
 
-  constructor(private readonly maxRounds: number) {}
+  constructor(private readonly maxRounds: number) {
+    if (!Number.isSafeInteger(maxRounds) || maxRounds < 1 || maxRounds > 32)
+      throw new TypeError("maxRounds must be between 1 and 32.");
+  }
 
   beginUserInitiatedStart(authorizationId: string): void {
     if (this.activeAuthorizationId) {
@@ -100,6 +104,7 @@ class StdioOAuthMrtrDriver implements StdioOAuthMrtrController {
   }
 
   endUserInitiatedStart(): void {
+    this.flows.clear();
     this.activeAuthorizationId = undefined;
   }
 
@@ -124,6 +129,14 @@ class StdioOAuthMrtrDriver implements StdioOAuthMrtrController {
         this.activeAuthorizationId &&
         authorizationId === this.activeAuthorizationId
       ) {
+        if (
+          this.flows.size > 0 ||
+          (typeof message.id === "string" && message.id.length > 256)
+        ) {
+          throw new Error(
+            "An OAuth request is already pending or its ID exceeds the limit.",
+          );
+        }
         trackedId = message.id;
         this.flows.set(message.id, {
           originalId: message.id,
@@ -224,11 +237,15 @@ class StdioOAuthMrtrDriver implements StdioOAuthMrtrController {
       );
     }
 
+    if (flow.handling) return;
+    flow.handling = true;
     const inputResponses: Record<string, UrlElicitationResult> = {};
     for (const [key, inputRequest] of Object.entries(
       incomplete.data.inputRequests,
     )) {
       inputResponses[key] = await this.urlHandler(inputRequest);
+      if (!this.activeAuthorizationId || this.flows.get(message.id) !== flow)
+        return;
     }
 
     const retryId = `mcp-stdio-oauth:${randomUUID()}`;
@@ -248,6 +265,7 @@ class StdioOAuthMrtrDriver implements StdioOAuthMrtrController {
     this.flows.set(retryId, {
       ...flow,
       rounds: flow.rounds + 1,
+      handling: false,
     });
     try {
       await sendMessage(retry as JSONRPCMessage, flow.sendOptions);

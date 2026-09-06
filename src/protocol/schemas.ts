@@ -9,7 +9,7 @@ import {
 // never normalize them: trimming an ID changes the server-selected identifier,
 // and trimming a state could turn an unknown value such as `" ready "` into the
 // one state clients are required to trust as non-blocking.
-const OpaqueNonEmptyStringSchema = z.string().min(1);
+const OpaqueNonEmptyStringSchema = z.string().min(1).max(8192);
 
 export const StdioOAuthExtensionCapabilitySchema = z
   .object({
@@ -21,11 +21,11 @@ export const StdioOAuthExtensionCapabilitySchema = z
 export const StdioOAuthAuthorizationSchema = z
   .object({
     id: OpaqueNonEmptyStringSchema,
-    provider: z.string().optional(),
-    label: z.string(),
-    state: z.string(),
+    provider: z.string().max(8192).optional(),
+    label: z.string().max(8192),
+    state: z.string().max(256),
     blocksUnattendedUse: z.boolean().default(true),
-    message: z.string().optional(),
+    message: z.string().max(8192).optional(),
   })
   .loose();
 
@@ -33,7 +33,7 @@ export const StdioOAuthStatusParamsSchema = z.object({}).loose();
 
 export const StdioOAuthStatusResultSchema = z
   .object({
-    authorizations: z.array(StdioOAuthAuthorizationSchema),
+    authorizations: z.array(StdioOAuthAuthorizationSchema).max(128),
   })
   .loose()
   .superRefine((result, context) => {
@@ -60,16 +60,16 @@ export const StdioOAuthStartParamsSchema = z
 export const StdioOAuthStartResultSchema = z
   .object({
     authorizationId: OpaqueNonEmptyStringSchema,
-    state: z.string(),
-    message: z.string().optional(),
+    state: z.string().max(256),
+    message: z.string().max(8192).optional(),
   })
   .loose();
 
 export const StdioOAuthRevocationDataSchema = z
   .object({
     authorizationId: OpaqueNonEmptyStringSchema,
-    state: z.string(),
-    message: z.string().optional(),
+    state: z.string().max(256),
+    message: z.string().max(8192).optional(),
   })
   .loose();
 
@@ -82,8 +82,8 @@ export const StdioOAuthNamespacedErrorDataSchema = z
 export const UrlElicitationRequestSchema = z
   .object({
     mode: z.literal("url"),
-    url: z.string().min(1),
-    message: z.string(),
+    url: z.string().min(1).max(8192),
+    message: z.string().max(8192),
   })
   .loose();
 

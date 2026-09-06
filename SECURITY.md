@@ -45,3 +45,7 @@ The package validates the scheme, loopback exception, embedded credentials, and 
 ## Dependency and release policy
 
 Run `npm audit` or an equivalent dependency scanner in release automation even though local npm output is configured to be quiet. Publish from protected tags with npm provenance and require review for dependency updates affecting MCP framing, URL parsing, cryptography, or OAuth behavior.
+
+## Resource and lifecycle limits
+
+The extension transport bounds concurrent starts, one-use handles and implementation deadlines, and passes an AbortSignal to provider implementations. Implementations must honour cancellation before persisting credentials or performing other side effects. Provider-owned persistence adapters must bound their own I/O. The reference Gmail command remains memory-only; use its published building blocks with an encrypted OS-backed token store for production. See [the maintenance review](./MAINTENANCE-2026.md) for tested boundaries and live acceptance gates.

@@ -180,3 +180,9 @@ npm run release
 ```
 
 The command starts `npm login` when necessary, runs the complete verification suite, publishes the public package, and checks that npm serves version `0.1.0`. Passwords, tokens, and one-time codes are handled only by npm's own interactive process. Tagged GitHub releases publish with provenance through the separate workflow.
+
+## September 2026 maintenance
+
+Node 22.19+ is tested across Linux, Windows and macOS. See [maintenance and deployment gates](./MAINTENANCE-2026.md) for actual MCP 2/legacy compatibility, provider deadlines, storage requirements and installed-artifact checks. This remains an experimental private extension; host support and separate user navigation consent are required.
+
+For SDK 2 tool handlers served through StdioOAuthServerTransport, return createStdioOAuthToolErrorResult(message, authorization) from mcp-stdio-oauth/server when authorization is required. The decorator emits the namespaced control-plane error only for negotiated clients; other clients receive an ordinary private tool error. Throwing SDK ProtocolError(-32042) is unsuitable for modern MCP because that numeric code also identifies the retired standard URL-elicitation error. The low-level protocol error helper remains available for transports that encode their own JSON-RPC errors.

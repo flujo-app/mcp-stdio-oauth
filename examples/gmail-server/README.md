@@ -31,3 +31,9 @@ This example deliberately uses an in-memory token store: authorization disappear
 Because the executable exposes one Gmail authorization slot, starting a new attempt supersedes the previous attempt. Callback exchange is single-use, cancellation and timeout abort in-flight network work, refreshes are single-flighted, and generation checks keep stale exchanges or refreshes from overwriting newer credentials or restoring revoked credentials.
 
 The authorization URL is delivered only through URL elicitation. The host must show the target and obtain separate consent before opening it; the server never launches a browser itself.
+
+## Provider-owned integration
+
+The published import mcp-stdio-oauth/examples/gmail exports GoogleOAuthManager, GmailLabelsService, MemoryGoogleTokenStore and the GoogleTokenStore/StoredGoogleTokens types without starting a process or browser. Supply a bounded, encrypted OS-backed store through GoogleOAuthManager({ clientId, scopes, tokenStore }) for a production host. The included command remains memory-only. Call both service and manager close() during host shutdown.
+
+Provider fetches, response sizes and active calls are bounded. Callbacks enforce method, Host, Origin and unique parameters; EOF closes pending listeners. Current limits and the live Google deployment gate are documented in [the maintenance review](../../MAINTENANCE-2026.md).
