@@ -60,7 +60,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.gmail.json",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json && tsc -p tsconfig.gmail.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "format": "prettier --write .",
     "lint": "prettier --check .",

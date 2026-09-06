@@ -35,3 +35,5 @@ The LF checkout policy makes Prettier verification deterministic on Windows. The
 - [Gmail labels.list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels/list)
 
 Installed wire verification found and fixed the SDK 2 collision between the private extension error code and legacy URL-elicitation errors. A process-nonce marker carries an ordinary tool result through the SDK, and StdioOAuthServerTransport emits the private JSON-RPC error only for a tracked, negotiated request. The marker is removed from normal unnegotiated responses. Tests exercise both wire eras and forged-marker rejection.
+
+Builds clean only the generated dist and dist-examples directories before compiling, so removed imports cannot leave obsolete modules in the published tarball. The independent installed-artifact gate exercises the result of that clean build.
