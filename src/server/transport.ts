@@ -8,6 +8,8 @@ import type {
 } from "@modelcontextprotocol/server";
 import { ProtocolError } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { decodeStdioOAuthToolError } from "./tool-error.js";
+import { abortable } from "../protocol/abort.js";
 
 import {
   createStdioOAuthClientCapabilities,
@@ -71,6 +73,12 @@ export interface StdioOAuthServerTransportOptions {
   };
   /** Maximum lifetime of one extension MRTR retry handle. */
   requestStateTtlMs?: number;
+  /** Maximum pending one-use handles (default 256, at most 1024). */
+  maxPendingRequestStates?: number;
+  /** Maximum concurrent extension start requests (default 16, at most 128). */
+  maxConcurrentStarts?: number;
+  /** Deadline for implementation work (default 30 seconds, at most 120 seconds). */
+  requestTimeoutMs?: number;
 }
 
 interface IssuedRequestState {
@@ -94,6 +102,10 @@ export class StdioOAuthServerTransport implements Transport {
 
   private readonly issuedRequestStates = new Map<string, IssuedRequestState>();
   private readonly requestStateTtlMs: number;
+  private readonly activeStarts = new Map<RequestId, AbortController>();
+  private closed = false;
+  private legacyToolErrors = false;
+  private readonly toolRequests = new Map<RequestId, boolean>();
 
   constructor(
     private readonly inner: Transport,
@@ -104,9 +116,18 @@ export class StdioOAuthServerTransport implements Transport {
       options.requestStateTtlMs ?? DEFAULT_REQUEST_STATE_TTL_MS;
     if (
       !Number.isSafeInteger(this.requestStateTtlMs) ||
-      this.requestStateTtlMs <= 0
+      this.requestStateTtlMs <= 0 ||
+      this.requestStateTtlMs > 600_000
     ) {
-      throw new TypeError("requestStateTtlMs must be a positive integer.");
+      throw new TypeError("requestStateTtlMs must be between 1 and 600000.");
+    }
+    for (const [name, value, maximum] of [
+      ["maxPendingRequestStates", options.maxPendingRequestStates ?? 256, 1024],
+      ["maxConcurrentStarts", options.maxConcurrentStarts ?? 16, 128],
+      ["requestTimeoutMs", options.requestTimeoutMs ?? 30_000, 120_000],
+    ] as const) {
+      if (!Number.isSafeInteger(value) || value < 1 || value > maximum)
+        throw new TypeError(name + " is outside its supported range.");
     }
   }
 
@@ -124,25 +145,43 @@ export class StdioOAuthServerTransport implements Transport {
 
   async start(): Promise<void> {
     this.inner.onclose = () => {
-      this.clearIssuedRequestStates();
+      this.stop();
       this.onclose?.();
     };
     this.inner.onerror = (error) => this.onerror?.(error);
     this.inner.onmessage = (message, extra) => {
+      if (isRequest(message) && message.method === "initialize") {
+        this.legacyToolErrors = supportsStdioOAuthClientCapabilities(
+          message.params?.capabilities,
+        );
+      }
+      if (isRequest(message) && message.method === "tools/call") {
+        if (
+          this.toolRequests.size >= 128 ||
+          this.toolRequests.has(message.id) ||
+          (typeof message.id === "string" && message.id.length > 256)
+        ) {
+          this.onerror?.(
+            new Error("Duplicate or excessive pending tool requests."),
+          );
+          void this.close().catch(() => {});
+          return;
+        }
+        const modern =
+          getEnvelope(message.params)?.[
+            "io.modelcontextprotocol/protocolVersion"
+          ] === "2026-07-28";
+        this.toolRequests.set(
+          message.id,
+          modern
+            ? supportsStdioOAuthClientCapabilities(
+                getClientCapabilities(message.params),
+              )
+            : this.legacyToolErrors,
+        );
+      }
       if (isRequest(message) && isModernStart(message)) {
-        void this.handleStart(message).catch((error: unknown) => {
-          const protocolError = this.toProtocolError(error);
-          void this.sendError(
-            message.id,
-            protocolError.code,
-            protocolError.message,
-            protocolError.data,
-          ).finally(() => {
-            this.onerror?.(
-              error instanceof Error ? error : new Error(String(error)),
-            );
-          });
-        });
+        void this.dispatchStart(message);
         return;
       }
       this.onmessage?.(message, extra);
@@ -151,15 +190,94 @@ export class StdioOAuthServerTransport implements Transport {
   }
 
   send(message: JSONRPCMessage, options?: TransportSendOptions): Promise<void> {
+    if ("id" in message && message.id !== undefined && !("method" in message)) {
+      const negotiated = this.toolRequests.get(message.id);
+      this.toolRequests.delete(message.id);
+      if ("result" in message) {
+        const result = asRecord(message.result);
+        const decoded = result ? decodeStdioOAuthToolError(result) : undefined;
+        if (decoded) {
+          const outbound =
+            negotiated === true
+              ? { jsonrpc: "2.0", id: message.id, error: decoded.error }
+              : { ...message, result: decoded.cleaned };
+          return this.inner.send(outbound as JSONRPCMessage, options);
+        }
+      }
+    }
     return this.inner.send(message, options);
   }
 
   close(): Promise<void> {
-    this.clearIssuedRequestStates();
+    this.stop();
     return this.inner.close();
   }
 
-  private async handleStart(request: JsonRpcRequest): Promise<void> {
+  private stop(): void {
+    this.closed = true;
+    this.toolRequests.clear();
+    this.clearIssuedRequestStates();
+    for (const controller of this.activeStarts.values()) controller.abort();
+    this.activeStarts.clear();
+  }
+
+  private async dispatchStart(request: JsonRpcRequest): Promise<void> {
+    if (this.closed) return;
+    if (
+      this.activeStarts.has(request.id) ||
+      (typeof request.id === "string" && request.id.length > 256)
+    ) {
+      try {
+        await this.sendError(
+          request.id,
+          -32600,
+          "Duplicate or oversized request ID",
+        );
+      } catch {
+        /* The pipe may already be closed. */
+      }
+      await this.close().catch(() => {});
+      return;
+    }
+    if (this.activeStarts.size >= (this.options.maxConcurrentStarts ?? 16)) {
+      await this.sendError(
+        request.id,
+        -32000,
+        "Too many pending OAuth requests",
+      ).catch(() => {});
+      return;
+    }
+    const controller = new AbortController();
+    this.activeStarts.set(request.id, controller);
+    const timer = setTimeout(
+      () => controller.abort(),
+      this.options.requestTimeoutMs ?? 30_000,
+    );
+    timer.unref?.();
+    try {
+      await this.handleStart(request, controller.signal);
+    } catch (error) {
+      if (!this.closed) {
+        const protocolError = this.toProtocolError(error);
+        await this.sendError(
+          request.id,
+          protocolError.code,
+          protocolError.message,
+          protocolError.data,
+        ).catch(() => {});
+        this.onerror?.(new Error("OAuth extension request failed."));
+      }
+    } finally {
+      clearTimeout(timer);
+      this.activeStarts.delete(request.id);
+      controller.abort();
+    }
+  }
+
+  private async handleStart(
+    request: JsonRpcRequest,
+    signal: AbortSignal,
+  ): Promise<void> {
     const capabilities = getClientCapabilities(request.params);
     if (!supportsStdioOAuthClientCapabilities(capabilities)) {
       await this.sendError(
@@ -243,13 +361,17 @@ export class StdioOAuthServerTransport implements Transport {
 
     const context = {
       mcpContext: implementationRequest,
+      signal,
       protocolVersion: "2026-07-28",
       clientEnvelope: getEnvelope(request.params),
       inputResponses,
       requestState: implementationRequestState,
     };
     const status = StdioOAuthStatusResultSchema.parse(
-      await this.implementation.getStatus(context),
+      await abortable(
+        Promise.resolve(this.implementation.getStatus(context)),
+        signal,
+      ),
     );
     const authorization = status.authorizations.find(
       (entry) => entry.id === params.authorizationId,
@@ -276,7 +398,11 @@ export class StdioOAuthServerTransport implements Transport {
       return;
     }
 
-    const result = await this.implementation.start(params, context);
+    const result = await abortable(
+      Promise.resolve(this.implementation.start(params, context)),
+      signal,
+    );
+    signal.throwIfAborted();
     const incomplete = StdioOAuthInputRequiredResultSchema.safeParse(result);
     if (incomplete.success) {
       const wireResult = this.issueRequestState(
@@ -317,6 +443,12 @@ export class StdioOAuthServerTransport implements Transport {
     authorizationId: string,
     result: StdioOAuthInputRequiredResult,
   ): StdioOAuthInputRequiredResult {
+    if (
+      this.issuedRequestStates.size >=
+      (this.options.maxPendingRequestStates ?? 256)
+    ) {
+      throw new ProtocolError(-32000, "Too many pending OAuth retry handles");
+    }
     let wireState: string;
     do {
       wireState = randomBytes(32).toString("base64url");

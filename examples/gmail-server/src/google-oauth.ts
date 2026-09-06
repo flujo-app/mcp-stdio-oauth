@@ -2,8 +2,13 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type Server as HttpServer } from "node:http";
 
 import { z } from "zod";
+import { abortable, fetchProviderJson } from "./provider-http.js";
 
-import type { GoogleTokenStore, StoredGoogleTokens } from "./token-store.js";
+import {
+  StoredGoogleTokensSchema,
+  type GoogleTokenStore,
+  type StoredGoogleTokens,
+} from "./token-store.js";
 
 const GOOGLE_AUTHORIZATION_ENDPOINT =
   "https://accounts.google.com/o/oauth2/v2/auth";
@@ -12,11 +17,24 @@ const CALLBACK_PATH = "/oauth2/callback";
 const ACCESS_TOKEN_SKEW_MS = 60_000;
 
 const TokenResponseSchema = z.object({
-  access_token: z.string().min(1),
-  expires_in: z.number().int().positive(),
-  refresh_token: z.string().min(1).optional(),
-  scope: z.string().optional(),
-  token_type: z.string().min(1).default("Bearer"),
+  access_token: z
+    .string()
+    .min(1)
+    .max(16_384)
+    .regex(/^[\x21-\x7e]+$/u),
+  expires_in: z.number().int().min(1).max(86_400),
+  refresh_token: z
+    .string()
+    .min(1)
+    .max(16_384)
+    .regex(/^[\x21-\x7e]+$/u)
+    .optional(),
+  scope: z
+    .string()
+    .max(16_384)
+    .regex(/^[\x20-\x7e]*$/u)
+    .optional(),
+  token_type: z.literal("Bearer").default("Bearer"),
 });
 
 const OAuthErrorSchema = z.object({
@@ -48,6 +66,7 @@ export interface GoogleOAuthConfig {
   scopes: string[];
   tokenStore: GoogleTokenStore;
   attemptTtlMs?: number;
+  requestTimeoutMs?: number;
 }
 
 export interface GoogleAuthorizationAttemptView {
@@ -80,22 +99,15 @@ function htmlPage(title: string, message: string): string {
   return `<!doctype html><meta charset="utf-8"><title>${title}</title><h1>${title}</h1><p>${message}</p>`;
 }
 
-async function readJson(response: Response): Promise<unknown> {
-  const text = await response.text();
-  if (text.length === 0) {
-    return {};
-  }
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return {};
-  }
-}
-
 export class GoogleOAuthManager {
   private readonly attempts = new Map<string, AuthorizationAttempt>();
   private readonly attemptTtlMs: number;
   private generation = 0;
+  private closed = false;
+  private pendingStarts = 0;
+  private readonly shutdown = new AbortController();
+  private readonly listeners = new Set<HttpServer>();
+  private pendingStoreOperations = 0;
   private tokenLock: Promise<void> = Promise.resolve();
   private refreshOperation: RefreshOperation | undefined;
 
@@ -104,12 +116,28 @@ export class GoogleOAuthManager {
       throw new TypeError("At least one Google OAuth scope is required.");
     }
     this.attemptTtlMs = config.attemptTtlMs ?? 5 * 60_000;
+    if (
+      !Number.isSafeInteger(this.attemptTtlMs) ||
+      this.attemptTtlMs < 1 ||
+      this.attemptTtlMs > 600_000 ||
+      (config.requestTimeoutMs !== undefined &&
+        (!Number.isSafeInteger(config.requestTimeoutMs) ||
+          config.requestTimeoutMs < 1 ||
+          config.requestTimeoutMs > 120_000)) ||
+      !config.clientId ||
+      config.clientId.length > 2048 ||
+      /[\r\n]/u.test(config.clientId) ||
+      config.scopes.some((scope) => !/^[\x21-\x7e]{1,2048}$/u.test(scope))
+    ) {
+      throw new TypeError("Invalid Google OAuth configuration.");
+    }
   }
 
   async isReady(): Promise<boolean> {
     const generation = this.generation;
     const tokens = await this.loadTokens();
     return (
+      !this.closed &&
       generation === this.generation &&
       tokens !== undefined &&
       (tokens.expiresAt > Date.now() + ACCESS_TOKEN_SKEW_MS ||
@@ -118,6 +146,9 @@ export class GoogleOAuthManager {
   }
 
   async createAuthorizationAttempt(): Promise<GoogleAuthorizationAttemptView> {
+    if (this.closed) throw new Error("Google OAuth manager is closed.");
+    if (this.pendingStarts >= 16)
+      throw new Error("Too many pending OAuth listeners.");
     this.invalidateAuthorizationWork();
     const generation = this.generation;
     const id = randomBytes(24).toString("base64url");
@@ -127,14 +158,27 @@ export class GoogleOAuthManager {
       .update(codeVerifier)
       .digest("base64url");
 
-    const listener = createServer();
-    await new Promise<void>((resolve, reject) => {
-      listener.once("error", reject);
-      listener.listen(0, "127.0.0.1", () => {
-        listener.off("error", reject);
-        resolve();
+    const listener = createServer({ maxHeaderSize: 8192 });
+    listener.headersTimeout = 10_000;
+    listener.requestTimeout = 15_000;
+    listener.timeout = 15_000;
+    this.listeners.add(listener);
+    listener.once("close", () => this.listeners.delete(listener));
+    this.pendingStarts += 1;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        listener.once("error", reject);
+        listener.listen(0, "127.0.0.1", () => {
+          listener.off("error", reject);
+          resolve();
+        });
       });
-    });
+    } catch (error) {
+      this.listeners.delete(listener);
+      throw error;
+    } finally {
+      this.pendingStarts -= 1;
+    }
 
     const address = listener.address();
     if (!address || typeof address === "string") {
@@ -177,7 +221,9 @@ export class GoogleOAuthManager {
     this.attempts.set(id, attempt);
 
     listener.on("request", (request, response) => {
-      void this.handleCallbackRequest(attempt, request.url ?? "/", response);
+      void this.handleCallbackRequest(attempt, request, response).catch(() => {
+        response.destroy();
+      });
     });
 
     return {
@@ -213,7 +259,9 @@ export class GoogleOAuthManager {
     this.closeAttemptRecord(attempt);
   }
 
-  async getAccessToken(): Promise<string | undefined> {
+  async getAccessToken(signal?: AbortSignal): Promise<string | undefined> {
+    if (this.closed) return undefined;
+    signal?.throwIfAborted();
     const generation = this.generation;
     const stored = await this.loadTokens();
     if (!stored || generation !== this.generation) {
@@ -228,7 +276,9 @@ export class GoogleOAuthManager {
     }
 
     if (this.refreshOperation?.generation === generation) {
-      return this.refreshOperation.promise;
+      return signal
+        ? abortable(this.refreshOperation.promise, signal)
+        : this.refreshOperation.promise;
     }
 
     const controller = new AbortController();
@@ -243,7 +293,46 @@ export class GoogleOAuthManager {
       }
     });
     this.refreshOperation = { generation, controller, promise };
-    return promise;
+    return signal ? abortable(promise, signal) : promise;
+  }
+
+  async getAccessGrant(
+    signal?: AbortSignal,
+  ): Promise<{ accessToken: string; generation: number } | undefined> {
+    const generation = this.generation;
+    const accessToken = await this.getAccessToken(signal);
+    return accessToken && generation === this.generation && !this.closed
+      ? { accessToken, generation }
+      : undefined;
+  }
+
+  /** Reject a failed request's token only if it is still the active credential. */
+  async rejectAccessToken(grant: {
+    accessToken: string;
+    generation: number;
+  }): Promise<void> {
+    await this.withTokenLock(async () => {
+      const current = await this.config.tokenStore.load();
+      if (
+        grant.generation !== this.generation ||
+        current?.accessToken !== grant.accessToken
+      )
+        return;
+      this.invalidateAuthorizationWork();
+      await this.config.tokenStore.delete();
+    });
+  }
+
+  /** Close all loopback sockets and abort provider work without deleting saved tokens. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.shutdown.abort();
+    this.invalidateAuthorizationWork();
+    for (const listener of this.listeners) {
+      listener.closeAllConnections();
+      if (listener.listening) listener.close();
+    }
   }
 
   async revokeLocalAuthorization(): Promise<void> {
@@ -304,6 +393,9 @@ export class GoogleOAuthManager {
   }
 
   private async withTokenLock<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.pendingStoreOperations >= 64)
+      throw new Error("Too many pending token-store operations.");
+    this.pendingStoreOperations += 1;
     const previous = this.tokenLock;
     let release!: () => void;
     this.tokenLock = new Promise<void>((resolve) => {
@@ -313,12 +405,20 @@ export class GoogleOAuthManager {
     try {
       return await operation();
     } finally {
+      this.pendingStoreOperations -= 1;
       release();
     }
   }
 
   private loadTokens(): Promise<StoredGoogleTokens | undefined> {
-    return this.withTokenLock(() => this.config.tokenStore.load());
+    return this.withTokenLock(async () => {
+      const saved = await this.config.tokenStore.load();
+      if (!saved) return undefined;
+      const parsed = StoredGoogleTokensSchema.safeParse(saved);
+      if (!parsed.success)
+        throw new Error("Invalid stored Google credentials.");
+      return parsed.data;
+    });
   }
 
   private deleteTokensIfCurrent(generation: number): Promise<void> {
@@ -356,10 +456,56 @@ export class GoogleOAuthManager {
 
   private async handleCallbackRequest(
     attempt: AuthorizationAttempt,
-    requestTarget: string,
+    request: import("node:http").IncomingMessage,
     response: import("node:http").ServerResponse,
   ): Promise<void> {
-    const requestUrl = new URL(requestTarget, attempt.redirectUri);
+    response.setHeader("cache-control", "no-store");
+    response.setHeader("referrer-policy", "no-referrer");
+    response.setHeader("x-content-type-options", "nosniff");
+    response.setHeader(
+      "content-security-policy",
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+    );
+    const fail = (status: number) => {
+      response.writeHead(status);
+      response.end("Invalid OAuth callback request.");
+    };
+    if (request.method !== "GET") {
+      fail(405);
+      return;
+    }
+    if (
+      request.headers.host !== new URL(attempt.redirectUri).host ||
+      request.headers.origin !== undefined
+    ) {
+      fail(403);
+      return;
+    }
+    const requestTarget = request.url ?? "";
+    if (
+      !requestTarget.startsWith("/") ||
+      requestTarget.startsWith("//") ||
+      requestTarget.length > 8192 ||
+      /[\\\r\n]/u.test(requestTarget)
+    ) {
+      fail(400);
+      return;
+    }
+    let requestUrl: URL;
+    try {
+      requestUrl = new URL(requestTarget, attempt.redirectUri);
+    } catch {
+      fail(400);
+      return;
+    }
+    if (
+      [...requestUrl.searchParams.keys()].some(
+        (key) => requestUrl.searchParams.getAll(key).length !== 1,
+      )
+    ) {
+      fail(400);
+      return;
+    }
     if (requestUrl.pathname !== CALLBACK_PATH) {
       response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
       response.end("Not found.");
@@ -478,13 +624,23 @@ export class GoogleOAuthManager {
       body.set("client_secret", this.config.clientSecret);
     }
 
-    const response = await fetch(GOOGLE_TOKEN_ENDPOINT, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body,
-      signal: attempt.abortController.signal,
-    });
-    const payload = await readJson(response);
+    const { response, payload } = await fetchProviderJson(
+      GOOGLE_TOKEN_ENDPOINT,
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body,
+      },
+      {
+        signal: AbortSignal.any([
+          attempt.abortController.signal,
+          this.shutdown.signal,
+        ]),
+        ...(this.config.requestTimeoutMs === undefined
+          ? {}
+          : { timeoutMs: this.config.requestTimeoutMs }),
+      },
+    );
     if (!response.ok) {
       throw new Error("Google token exchange failed.");
     }
@@ -522,13 +678,20 @@ export class GoogleOAuthManager {
     let response: Response;
     let payload: unknown;
     try {
-      response = await fetch(GOOGLE_TOKEN_ENDPOINT, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body,
-        signal,
-      });
-      payload = await readJson(response);
+      ({ response, payload } = await fetchProviderJson(
+        GOOGLE_TOKEN_ENDPOINT,
+        {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body,
+        },
+        {
+          signal: AbortSignal.any([signal, this.shutdown.signal]),
+          ...(this.config.requestTimeoutMs === undefined
+            ? {}
+            : { timeoutMs: this.config.requestTimeoutMs }),
+        },
+      ));
     } catch (error) {
       if (signal.aborted || generation !== this.generation) {
         return undefined;

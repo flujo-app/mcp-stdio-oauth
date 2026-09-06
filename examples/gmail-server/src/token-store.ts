@@ -1,8 +1,10 @@
+import { z } from "zod";
+
 export interface StoredGoogleTokens {
   accessToken: string;
-  refreshToken?: string;
+  refreshToken?: string | undefined;
   expiresAt: number;
-  scope?: string;
+  scope?: string | undefined;
   tokenType: string;
 }
 
@@ -25,10 +27,33 @@ export class MemoryGoogleTokenStore implements GoogleTokenStore {
   }
 
   async save(tokens: StoredGoogleTokens): Promise<void> {
-    this.tokens = { ...tokens };
+    const parsed = StoredGoogleTokensSchema.safeParse(tokens);
+    if (!parsed.success) throw new Error("Invalid stored Google credentials.");
+    this.tokens = parsed.data;
   }
 
   async delete(): Promise<void> {
     this.tokens = undefined;
   }
 }
+
+export const StoredGoogleTokensSchema = z.object({
+  accessToken: z
+    .string()
+    .min(1)
+    .max(16_384)
+    .regex(/^[\x21-\x7e]+$/u),
+  refreshToken: z
+    .string()
+    .min(1)
+    .max(16_384)
+    .regex(/^[\x21-\x7e]+$/u)
+    .optional(),
+  expiresAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  scope: z
+    .string()
+    .max(16_384)
+    .regex(/^[\x20-\x7e]*$/u)
+    .optional(),
+  tokenType: z.literal("Bearer"),
+});
