@@ -22,6 +22,11 @@ export class UnsafeElicitationUrlError extends Error {
 }
 
 export function validateElicitationUrl(value: string): ValidatedElicitationUrl {
+  if (value.length > 8192 || /[\u0000-\u0020\u007f\\]/u.test(value)) {
+    throw new UnsafeElicitationUrlError(
+      "The elicitation URL contains unsafe characters or exceeds its limit.",
+    );
+  }
   let url: URL;
   try {
     url = new URL(value);

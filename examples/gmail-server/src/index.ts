@@ -8,11 +8,8 @@ import {
 import { z } from "zod";
 
 import {
-  createStdioOAuthProtocolError,
-  STDIO_OAUTH_ERROR_CODE,
-} from "../../../src/protocol/index.js";
-import {
   createUrlAuthorizationRequest,
+  createStdioOAuthToolErrorResult,
   readUrlElicitationResult,
   registerStdioOAuthExtension,
   StdioOAuthServerTransport,
@@ -20,21 +17,13 @@ import {
 } from "../../../src/server/index.js";
 import { GoogleOAuthManager } from "./google-oauth.js";
 import { MemoryGoogleTokenStore } from "./token-store.js";
+import {
+  AuthorizationRequiredError,
+  GmailLabelsService,
+} from "./gmail-labels.js";
 
 const AUTHORIZATION_ID = "gmail-account";
 const DEFAULT_SCOPES = ["https://www.googleapis.com/auth/gmail.labels"];
-const GmailLabelsResponseSchema = z.object({
-  labels: z
-    .array(
-      z.object({
-        id: z.string(),
-        name: z.string(),
-        type: z.string().optional(),
-      }),
-    )
-    .default([]),
-});
-
 const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
 if (!clientId) {
   throw new Error("Set GOOGLE_CLIENT_ID before starting the Gmail example.");
@@ -55,22 +44,7 @@ const oauth = new GoogleOAuthManager({
   tokenStore,
 });
 
-function authorizationRequired(message: string): ProtocolError {
-  const protocolError = createStdioOAuthProtocolError(
-    STDIO_OAUTH_ERROR_CODE,
-    message,
-    {
-      authorizationId: AUTHORIZATION_ID,
-      state: "authorization_required",
-      message,
-    },
-  );
-  return new ProtocolError(
-    protocolError.code,
-    protocolError.message,
-    protocolError.data,
-  );
-}
+const gmail = new GmailLabelsService(oauth);
 
 const implementation: StdioOAuthServerImplementation = {
   async getStatus() {
@@ -142,7 +116,12 @@ const implementation: StdioOAuthServerImplementation = {
       };
     }
 
+    context.signal?.throwIfAborted();
     const attempt = await oauth.createAuthorizationAttempt();
+    if (context.signal?.aborted) {
+      oauth.closeAttempt(attempt.id);
+      context.signal.throwIfAborted();
+    }
     return createUrlAuthorizationRequest({
       url: attempt.authorizationUrl,
       message: "Authorize this local server to list Gmail labels.",
@@ -158,7 +137,7 @@ const transport = new StdioOAuthServerTransport(
   { serverInfo },
 );
 
-serveStdio(
+const serving = serveStdio(
   () => {
     const server = new McpServer(serverInfo, { capabilities: {} });
     registerStdioOAuthExtension(server, implementation);
@@ -167,38 +146,29 @@ serveStdio(
       {
         description: "List labels in the authorized Gmail account.",
         inputSchema: z.object({}),
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
-      async () => {
-        const accessToken = await oauth.getAccessToken();
-        if (!accessToken) {
-          throw authorizationRequired(
-            "Gmail authorization is missing, expired, or revoked.",
-          );
-        }
-
-        const response = await fetch(
-          "https://gmail.googleapis.com/gmail/v1/users/me/labels",
-          { headers: { authorization: `Bearer ${accessToken}` } },
-        );
-        if (response.status === 401) {
-          await oauth.revokeLocalAuthorization();
-          throw authorizationRequired(
-            "Google rejected the saved Gmail authorization.",
-          );
-        }
-        if (!response.ok) {
+      async (_args, context) => {
+        let labels;
+        try {
+          labels = await gmail.list(context.mcpReq.signal);
+        } catch (error) {
+          if (error instanceof AuthorizationRequiredError)
+            return createStdioOAuthToolErrorResult(error.message, {
+              authorizationId: AUTHORIZATION_ID,
+              state: "authorization_required",
+              message: error.message,
+            });
           throw new ProtocolError(
             -32603,
-            `Gmail labels request failed with HTTP ${response.status}.`,
+            "Gmail request failed or was cancelled.",
           );
         }
-
-        const result = GmailLabelsResponseSchema.parse(await response.json());
-        const labels = result.labels.map(({ id, name, type }) => ({
-          id,
-          name,
-          ...(type === undefined ? {} : { type }),
-        }));
         return {
           content: [
             {
@@ -210,6 +180,8 @@ serveStdio(
             },
           ],
           structuredContent: { labels },
+          ttlMs: 0,
+          cacheScope: "private",
         };
       },
     );
@@ -217,8 +189,28 @@ serveStdio(
   },
   {
     transport,
-    onerror(error) {
-      process.stderr.write(`${error.message}\n`);
+    legacy: "serve",
+    onerror() {
+      process.stderr.write("Gmail MCP transport error.\n");
     },
   },
 );
+
+let closing = false;
+async function shutdown(): Promise<void> {
+  if (closing) return;
+  closing = true;
+  gmail.close();
+  oauth.close();
+  await serving.close();
+}
+process.stdin.once("end", () => {
+  void shutdown();
+});
+process.stdin.once("close", () => {
+  void shutdown();
+});
+for (const signal of ["SIGINT", "SIGTERM"] as const)
+  process.once(signal, () => {
+    void shutdown();
+  });

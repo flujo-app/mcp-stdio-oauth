@@ -1,6 +1,6 @@
 {
   "name": "mcp-stdio-oauth",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Experimental MCP extension for proactive third-party OAuth readiness discovery on local stdio servers.",
   "type": "module",
   "license": "MIT",
@@ -13,7 +13,7 @@
     "url": "https://github.com/flujo-app/mcp-stdio-oauth/issues"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.19.0"
   },
   "files": [
     "dist",
@@ -23,7 +23,8 @@
     "SPEC.md",
     "SECURITY.md",
     "LICENSE",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "MAINTENANCE-2026.md"
   ],
   "bin": {
     "mcp-stdio-oauth-gmail": "./dist-examples/examples/gmail-server/src/index.js"
@@ -52,10 +53,14 @@
     "./conformance": {
       "types": "./dist/conformance/index.d.ts",
       "import": "./dist/conformance/index.js"
+    },
+    "./examples/gmail": {
+      "types": "./dist-examples/examples/gmail-server/src/api.d.ts",
+      "import": "./dist-examples/examples/gmail-server/src/api.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.gmail.json",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json && tsc -p tsconfig.gmail.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "format": "prettier --write .",
     "lint": "prettier --check .",
@@ -69,13 +74,13 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "^2.0.0",
-    "zod": "^4.4.3"
+    "@modelcontextprotocol/server": "2.5.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "^2.0.0",
-    "@modelcontextprotocol/node": "^2.0.0",
-    "@types/node": "^24.0.0",
+    "@modelcontextprotocol/client": "2.5.0",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@types/node": "22.20.1",
     "@vitest/coverage-v8": "^4.1.10",
     "prettier": "^3.9.6",
     "tsx": "^4.23.4",
