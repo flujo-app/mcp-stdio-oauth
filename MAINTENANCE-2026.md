@@ -1,6 +1,6 @@
 # September 2026 maintenance review
 
-This is an experimental **private stdio extension**. MCP 2 support means actual MCP 2026-07-28 discovery and initialize-era compatibility, verified against SDK 2.0.0. Hosts must implement this extension and obtain a user's separate navigation consent.
+This is an experimental **private stdio extension**. MCP 2 support means actual MCP 2026-07-28 discovery and initialize-era compatibility, verified against SDK 2.5.0 (server/client) and 2.1.2 (node). Hosts must implement this extension and obtain a user's separate navigation consent.
 
 ## Implemented boundaries
 

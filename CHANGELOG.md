@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented here.
 
+## 0.1.1 - 2026-12-12
+
+- Harden the OAuth lifecycle: bounded provider requests, exact callback Host checks, cancellable flows and one active consent flow per client.
+- Verify modern and legacy MCP wire behaviour against the installed package.
+- Update the MCP SDK to server/client 2.5.0 and node 2.1.2, and zod to 4.6.6, for their security fixes.
+
 ## 0.1.0 - 2026-08-03
 
 - Define experimental extension `co.com.flujo/mcp-stdio-oauth` version `0.1`.
